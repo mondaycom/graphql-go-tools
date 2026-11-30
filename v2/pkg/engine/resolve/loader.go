@@ -30,6 +30,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/errorcodes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/mondaytweaks"
 )
 
 const (
@@ -1483,11 +1484,22 @@ func (l *Loader) renderErrorsFailedDeps(fetchItem *FetchItem, res *result) error
 
 func (l *Loader) renderErrorsFailedToFetch(fetchItem *FetchItem, res *result, reason string) error {
 	l.recordSubgraphError(res, res.err, NewSubgraphError(res.ds, fetchItem.ResponsePath, reason, res.statusCode))
+
+	// Wrap the error in a SUBREQUEST_HTTP_ERROR code if the Apollo Router compatibility mode is enabled
+	// This way we can avoid exposing subgraph architecture to clients
+	if mondaytweaks.ApolloRouterCompatibilitySubrequestHTTPError.Load() && l.apolloRouterCompatibilitySubrequestHTTPError && res.statusCode >= 400 {
+		return l.addApolloRouterCompatibilityError(res)
+	}
+
 	errorObject, err := astjson.ParseWithArena(l.jsonArena, l.renderSubgraphBaseError(res.ds, fetchItem.ResponsePath, reason))
 	if err != nil {
 		return err
 	}
 	l.setSubgraphStatusCode([]*astjson.Value{errorObject}, res.statusCode)
+	if mondaytweaks.AddExtensionCodeToTransportErrors.Load() {
+		l.optionallyEnsureExtensionErrorCode([]*astjson.Value{errorObject})
+		l.optionallyAttachServiceNameToErrorExtension([]*astjson.Value{errorObject}, res.ds.Name)
+	}
 	// for efficiency purposes, resolvable.errors is not initialized
 	// don't change this, it's measurable
 	// downside: we have to verify it's initialized before appending to it
@@ -1503,6 +1515,15 @@ func (l *Loader) renderErrorsStatusFallback(fetchItem *FetchItem, res *result, s
 	}
 
 	l.recordSubgraphError(res, res.err, NewSubgraphError(res.ds, fetchItem.ResponsePath, reason, res.statusCode))
+
+	// A non-2XX response with no GraphQL errors body bypasses mergeErrors, which is where
+	// the Apollo Router compatibility error (SUBREQUEST_HTTP_ERROR) is normally attached.
+	// When that compatibility mode is enabled for a server/client error, emit the same
+	// coded error here instead of a bare status message so status-only failures are shaped
+	// identically to the errors-body path and downstream consumers can normalize them.
+	if mondaytweaks.ApolloRouterCompatibilitySubrequestHTTPError.Load() && l.apolloRouterCompatibilitySubrequestHTTPError && statusCode >= 400 {
+		return l.addApolloRouterCompatibilityError(res)
+	}
 
 	errorObject, err := astjson.ParseWithArena(l.jsonArena, fmt.Sprintf(`{"message":"%s"}`, reason))
 	if err != nil {
