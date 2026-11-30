@@ -424,6 +424,7 @@ func (p *Planner[T]) ConfigureFetch() resolve.FetchConfiguration {
 			Mapping:           p.config.grpc.Mapping,
 			Compiler:          p.config.grpc.Compiler,
 			Disabled:          p.config.grpc.Disabled,
+			UseProtoReflect:   p.config.grpc.UseProtoReflect,
 			FederationConfigs: p.dataSourcePlannerConfig.RequiredFields,
 			// TODO: remove fallback logic in visitor for subgraph name and
 			// add proper error handling if the subgraph name is not set in the mapping
@@ -2163,6 +2164,11 @@ type SubscriptionSource struct {
 func (s *SubscriptionSource) HashTriggerInput(input []byte, xxh *xxhash.Digest) error {
 	_, err := xxh.Write(input)
 	return err
+}
+
+// Negotiate accepts every input. Plain GraphQL subscriptions have nothing to negotiate.
+func (s *SubscriptionSource) Negotiate(_ *resolve.Context, _ []byte) (resolve.NegotiatedParams, error) {
+	return resolve.NegotiatedParams{}, nil
 }
 
 // Start the subscription. The updater is called on new events. Start needs to be called in a separate goroutine.

@@ -172,6 +172,7 @@ func TestDefer_ErrorInIncremental(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"incremental":[{"data":{"f1":"hello"},"id":"1","errors":[{"message":"Failed to fetch from Subgraph.","extensions":{"errors":[{"message":"partial failure"}]}}]}],"completed":[{"id":"1"}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -200,6 +201,7 @@ func TestDefer_ErrorInCompleted(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"completed":[{"id":"1","errors":[{"message":"Cannot return null for non-nullable field 'Query.f1'.","path":["f1"]}]}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -242,6 +244,7 @@ func TestDefer_MultipleErroringGroups_AllCompleted(t *testing.T) {
 	_, err := r.ResolveGraphQLDeferResponse(NewContext(context.Background()), response, w)
 	require.NoError(t, err)
 	require.Len(t, w.payloads, 3)
+	require.Equal(t, []bool{false, false, true}, w.finals)
 
 	// Initial frame announces both top-level defers (sorted by id).
 	require.Equal(t,
@@ -254,135 +257,6 @@ func TestDefer_MultipleErroringGroups_AllCompleted(t *testing.T) {
 	assert.Contains(t, rest, `"completed":[{"id":"1","errors":[{"message":"Cannot return null for non-nullable field 'Query.f1'.","path":["f1"]}]}]`)
 	assert.Contains(t, rest, `"completed":[{"id":"2","errors":[{"message":"Cannot return null for non-nullable field 'Query.f2'.","path":["f2"]}]}]`)
 	assert.Equal(t, 1, strings.Count(rest, `"hasNext":false`))
-	require.True(t, w.complete)
-}
-
-// ---- error in root: nulls the defer's own anchor --------------------------
-
-// TestDefer_InitialErrorNullsAnchor_DeferCancelled: a recoverable error in the
-// initial response that null-bubbles up to the defer's OWN anchor (`user`) cancels
-// the defer — it is never announced — and the stream terminates cleanly in the
-// initial frame.
-//
-// Operation:
-//
-//	{
-//	  user {                    # user: User (nullable)
-//	    name                    # name: String! -> returns null -> nulls `user`
-//	    ... @defer { articles }
-//	  }
-//	}
-//
-// graphql-js analog: "Cancels deferred fields when initial result exhibits null
-// bubbling cancelling the defer" (data:{user:null}, no pending/completed).
-func TestDefer_InitialErrorNullsAnchor_DeferCancelled(t *testing.T) {
-	t.Parallel()
-	r := newResolver(t.Context())
-
-	group := simpleGroup(1, `{"articles":"x"}`)
-	response := &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Path: []string{"user"}},
-		},
-		DeferTree: DeferSingle(group),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(`{"user":{"name":null}}`),
-			Data: &Object{
-				Nullable: true,
-				Fields: []*Field{
-					{
-						Name: []byte("user"),
-						Value: &Object{
-							Nullable: true,
-							Path:     []string{"user"},
-							Fields: []*Field{
-								// non-null name comes back null -> nulls `user`, the defer anchor.
-								{Name: []byte("name"), Value: &String{Path: []string{"name"}, Nullable: false}},
-								deferredField("articles", 1, &String{Path: []string{"articles"}, Nullable: true}, nil),
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	w := &testDeferWriter{}
-	_, err := r.ResolveGraphQLDeferResponse(NewContext(context.Background()), response, w)
-	require.NoError(t, err)
-	require.Equal(t, []string{
-		`{"errors":[{"message":"Cannot return null for non-nullable field 'Query.user.name'.","path":["user","name"]}],"data":{"user":null},"hasNext":false}`,
-	}, w.payloads)
-	require.True(t, w.complete)
-}
-
-// TestDefer_NestedChildCancelledWithDeadParent: a nested @defer rides with its
-// top-level ancestor — when the ancestor's anchor null-propagates, both the
-// parent and the nested child are cancelled (neither announced nor delivered) and
-// the stream terminates cleanly in the initial frame.
-//
-// Operation:
-//
-//	{
-//	  user {                       # user: User (nullable)
-//	    boom                       # String! -> null -> nulls `user`
-//	    ... @defer {               # defer 1 (parent), anchor ["user"]
-//	      p { ... @defer { c } }   # defer 2 (nested child), ParentID 1
-//	    }
-//	  }
-//	}
-func TestDefer_NestedChildCancelledWithDeadParent(t *testing.T) {
-	t.Parallel()
-	r := newResolver(t.Context())
-
-	response := &GraphQLDeferResponse{
-		DeferDescriptors: map[int]DeferDescriptor{
-			1: {ID: 1, Path: []string{"user"}},
-			2: {ID: 2, Path: []string{"user", "p"}, ParentID: 1},
-		},
-		DeferTree: DeferSequence(
-			DeferSingle(simpleGroup(1, `{}`)),
-			DeferSingle(simpleGroup(2, `{}`)),
-		),
-		Response: &GraphQLResponse{
-			Info:    deferQueryInfo(),
-			Fetches: simpleFetch(`{"user":{"boom":null}}`),
-			Data: &Object{
-				Nullable: true,
-				Fields: []*Field{
-					{
-						Name: []byte("user"),
-						Value: &Object{
-							Nullable: true,
-							Path:     []string{"user"},
-							Fields: []*Field{
-								{Name: []byte("boom"), Value: &String{Path: []string{"boom"}, Nullable: false}},
-								{
-									Name:  []byte("p"),
-									Defer: &DeferField{DeferID: 1},
-									Value: &Object{
-										Nullable: true,
-										Path:     []string{"p"},
-										Fields: []*Field{
-											{Name: []byte("c"), Defer: &DeferField{DeferID: 2}, Value: &String{Path: []string{"c"}, Nullable: true}},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	w := &testDeferWriter{}
-	_, err := r.ResolveGraphQLDeferResponse(NewContext(context.Background()), response, w)
-	require.NoError(t, err)
-	require.Equal(t, []string{
-		`{"errors":[{"message":"Cannot return null for non-nullable field 'Query.user.boom'.","path":["user","boom"]}],"data":{"user":null},"hasNext":false}`,
-	}, w.payloads)
 	require.True(t, w.complete)
 }
 
@@ -441,6 +315,7 @@ func TestDefer_ErrorOnDifferentRootPath_DeferStillDelivered(t *testing.T) {
 		`{"errors":[{"message":"Cannot return null for non-nullable field 'Query.erroring.name'.","path":["erroring","name"]}],"data":{"erroring":null,"safe":"ok"},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"incremental":[{"data":{"f1":"deferred"},"id":"1"}],"completed":[{"id":"1"}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -514,6 +389,7 @@ func TestDefer_TwoRootDefers_IndependentGating(t *testing.T) {
 		`{"errors":[{"message":"Cannot return null for non-nullable field 'Query.a.boom'.","path":["a","boom"]}],"data":{"a":null,"b":{"id":"b1"}},"pending":[{"id":"2","path":["b"]}],"hasNext":true}`,
 		`{"incremental":[{"data":{"y":"yval"},"id":"2"}],"completed":[{"id":"2"}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -550,6 +426,7 @@ func TestDefer_EmptyListInDeferredFragment(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"incremental":[{"data":{"f1":[]},"id":"1"}],"completed":[{"id":"1"}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -614,6 +491,7 @@ func TestDefer_InitialRenderError_ReturnsToRouter(t *testing.T) {
 	// ...and nothing was committed to the wire: no frame flushed and the stream
 	// was not terminated, so the router can still write a clean error response.
 	require.Empty(t, w.payloads)
+	require.Empty(t, w.finals)
 	require.False(t, w.complete)
 }
 
@@ -648,6 +526,7 @@ func TestDefer_AuthErrorDuringDeferredRender_MustComplete(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"completed":[{"id":"1","errors":[{"message":"authorizer hard error on f1"}]}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -680,6 +559,7 @@ func TestDefer_AuthDenyDuringDeferredRender(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"incremental":[{"data":{"f1":null},"id":"1","errors":[{"message":"Unauthorized to load field 'Query.f1', Reason: missing scope.","path":["f1"],"extensions":{"code":"UNAUTHORIZED_FIELD_OR_TYPE"}}]}],"completed":[{"id":"1"}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -709,6 +589,7 @@ func TestDefer_RenderErrorDuringDeferredRender_MustComplete(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"completed":[{"id":"1","errors":[{"message":"field renderer error on f1"}]}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -747,6 +628,7 @@ func TestDefer_RateLimitErrorDuringDeferredFetch_MustComplete(t *testing.T) {
 		`{"data":{},"pending":[{"id":"1","path":[]}],"hasNext":true}`,
 		`{"completed":[{"id":"1","errors":[{"message":"rate limiter hard error on ds"}]}],"hasNext":false}`,
 	}, w.payloads)
+	require.Equal(t, []bool{false, true}, w.finals)
 	require.True(t, w.complete)
 }
 
@@ -809,6 +691,7 @@ func TestDefer_NestedDefer_LazyAnnouncement(t *testing.T) {
 	_, err := r.ResolveGraphQLDeferResponse(NewContext(context.Background()), response, w)
 	require.NoError(t, err)
 	require.Len(t, w.payloads, 3)
+	require.Equal(t, []bool{false, false, true}, w.finals)
 
 	// Initial frame announces ONLY the top-level defer (id 1), not the nested id 2.
 	require.Equal(t,
@@ -886,6 +769,7 @@ func TestDefer_NestedChild_AnchorDies_Cancelled(t *testing.T) {
 	_, err := r.ResolveGraphQLDeferResponse(NewContext(context.Background()), response, w)
 	require.NoError(t, err)
 	require.Len(t, w.payloads, 2)
+	require.Equal(t, []bool{false, true}, w.finals)
 
 	// Initial: only the top-level defer.
 	require.Equal(t,

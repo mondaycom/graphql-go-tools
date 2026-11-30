@@ -72,10 +72,14 @@ func (f *FakeSource) HashTriggerInput(input []byte, xxh *xxhash.Digest) error {
 	return err
 }
 
+func (f *FakeSource) Negotiate(_ *Context, _ []byte) (NegotiatedParams, error) {
+	return NegotiatedParams{}, nil
+}
+
 func (f *FakeSource) Start(ctx *Context, headers http.Header, input []byte, updater SubscriptionUpdater) error {
 	go func() {
 		for i, u := range f.updates {
-			updater.Update([]byte(u))
+			updater.Update([]byte(u), nil)
 			if i < len(f.updates)-1 {
 				time.Sleep(f.interval)
 			}

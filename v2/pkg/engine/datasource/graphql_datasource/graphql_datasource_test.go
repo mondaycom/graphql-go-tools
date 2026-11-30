@@ -8462,7 +8462,7 @@ func (t *testSubscriptionUpdater) Heartbeat() {
 	t.updates = append(t.updates, "{}")
 }
 
-func (t *testSubscriptionUpdater) Update(data []byte) {
+func (t *testSubscriptionUpdater) Update(data []byte, _ *resolve.SubscriptionUpdateMetadata) {
 	t.mux.Lock()
 	defer t.mux.Unlock()
 	t.updates = append(t.updates, string(data))
@@ -8496,7 +8496,7 @@ func (t *testSubscriptionUpdater) Subscriptions() map[context.Context]resolve.Su
 }
 
 // empty method to satisfy the interface, not used in this tests
-func (t *testSubscriptionUpdater) UpdateSubscription(id resolve.SubscriptionIdentifier, data []byte) {
+func (t *testSubscriptionUpdater) UpdateSubscription(id resolve.SubscriptionIdentifier, data []byte, md *resolve.SubscriptionUpdateMetadata) {
 }
 
 func TestSubscriptionSource_Start(t *testing.T) {
@@ -9119,6 +9119,20 @@ func TestSubscriptionSource_SubscriptionOnStart(t *testing.T) {
 		err := subscriptionSource.SubscriptionOnStart(ctx, []byte(`{"variables": {}, "extensions": {}, "operationName": "LiveMessages", "query": "subscription LiveMessages { messageAdded(roomName: \"#test\") { text createdBy } }"}`))
 		require.Error(t, err)
 		assert.ErrorContains(t, err, "test error")
+	})
+}
+
+func TestSubscriptionSource_DeliveryGuarantee(t *testing.T) {
+	input := []byte(`{"method":"POST","url":"http://localhost:4000","body":{"query":"subscription { counter }"}}`)
+
+	t.Run("Negotiate accepts input without negotiating a guarantee", func(t *testing.T) {
+		// Plain GraphQL subscriptions must never be rejected and have no delivery guarantee to negotiate.
+		subscriptionSource := SubscriptionSource{}
+		ctx := resolve.NewContext(t.Context())
+
+		negotiated, err := subscriptionSource.Negotiate(ctx, input)
+		require.NoError(t, err)
+		assert.Empty(t, negotiated)
 	})
 }
 

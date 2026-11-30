@@ -20,10 +20,8 @@ type DataSourceFilter struct {
 	nodes *NodeSuggestions
 
 	enableSelectionReasons bool
-	secondaryRun           bool
 
 	fieldDependsOn       map[int][]int
-	newFieldRefs         map[int]struct{}
 	unfetchableFieldRefs map[int]struct{}
 	dataSources          []DataSource
 
@@ -36,18 +34,16 @@ type DataSourceFilter struct {
 	jumpsForPathForTypename map[KeyIndex]*DataSourceJumpsGraph
 	dsHashesHavingKeys      map[DSHash]struct{}
 
-	maxDataSourceCollectorsConcurrency uint
-	nodesCollector                     *nodesCollector
+	nodesCollector *nodesCollector
 }
 
-func NewDataSourceFilter(operation, definition *ast.Document, report *operationreport.Report, dataSources []DataSource, newFieldRefs map[int]struct{}) *DataSourceFilter {
+func NewDataSourceFilter(operation, definition *ast.Document, report *operationreport.Report, dataSources []DataSource) *DataSourceFilter {
 	return &DataSourceFilter{
-		operation:    operation,
-		definition:   definition,
-		report:       report,
-		dataSources:  dataSources,
-		nodes:        NewNodeSuggestions(),
-		newFieldRefs: newFieldRefs,
+		operation:   operation,
+		definition:  definition,
+		report:      report,
+		dataSources: dataSources,
+		nodes:       NewNodeSuggestions(),
 	}
 }
 
@@ -59,9 +55,10 @@ func (f *DataSourceFilter) EnableFallbackKeyJumps() {
 	f.allowFallbackKeyJumps = true
 }
 
-// WithMaxDataSourceCollectorsConcurrency sets the maximum number of concurrent data source collectors
-func (f *DataSourceFilter) WithMaxDataSourceCollectorsConcurrency(maxConcurrency uint) *DataSourceFilter {
-	f.maxDataSourceCollectorsConcurrency = maxConcurrency
+// WithMaxDataSourceCollectorsConcurrency returns the filter unchanged.
+//
+// Deprecated: has no effect. Set GOMAXPROCS to limit the CPU used by planning.
+func (f *DataSourceFilter) WithMaxDataSourceCollectorsConcurrency(_ uint) *DataSourceFilter {
 	return f
 }
 
@@ -89,7 +86,6 @@ func (f *DataSourceFilter) FilterDataSources(landedTo map[int]DSHash, fieldDepen
 		}
 	}
 
-	f.secondaryRun = true
 	return used, suggestions
 }
 
@@ -105,6 +101,7 @@ func (f *DataSourceFilter) findBestDataSourceSet(landedTo map[int]DSHash) (*Node
 	f.selectUniqueNodes()
 	f.selectDuplicateNodes(false)
 	f.selectDuplicateNodes(true)
+	f.assignDeferKeyJumps()
 
 	uniqueDataSourceHashes := f.nodes.populateHasSuggestions()
 
@@ -122,16 +119,14 @@ func (f *DataSourceFilter) applyLandedTo(landedTo map[int]DSHash) {
 	}
 
 	for fieldRef, dsHash := range landedTo {
-		treeNodeID := TreeNodeID(fieldRef)
-
-		node, ok := f.nodes.responseTree.Find(treeNodeID)
+		field, ok := f.nodes.responseTree.find(fieldRef)
 		if !ok {
 			// no such node in the tree
 			// we may removed it as orphaned
 			continue
 		}
 
-		nodeData := node.GetData()
+		nodeData := field.suggestionIndexes
 		for _, itemID := range nodeData {
 			if f.nodes.items[itemID].DataSourceHash == dsHash {
 				f.nodes.items[itemID].unselect()
@@ -171,17 +166,15 @@ func (f *DataSourceFilter) collectNodes() {
 			dataSources:          f.dataSources,
 			nodes:                f.nodes,
 			report:               f.report,
-			maxConcurrency:       f.maxDataSourceCollectorsConcurrency,
 			seenKeys:             make(map[SeenKeyPath]struct{}),
 			fieldInfo:            make(map[int]fieldInfo),
-			newFieldRefs:         f.newFieldRefs,
 			unfetchableFieldRefs: f.unfetchableFieldRefs,
 		}
 
-		f.nodesCollector.initVisitors()
+		f.nodesCollector.init()
 	}
 
-	keysInfo := f.nodesCollector.CollectNodes()
+	keysInfo := f.nodesCollector.Collect()
 
 	if f.dsHashesHavingKeys == nil {
 		f.dsHashesHavingKeys = make(map[DSHash]struct{})
@@ -441,6 +434,88 @@ func sourceConnectionUsesFallback(path SourceConnection) bool {
 	return false
 }
 
+// assignDeferKeyJumps gives the branch node of a deferred field below a mutation root field a key jump into its own data source.
+// The deferred fetch then starts at the nearest entity above the field, so it does not run the mutation again.
+// A field without a branch node moves into the initial response in NodeSuggestions.ProcessDefer.
+func (f *DataSourceFilter) assignDeferKeyJumps() {
+	mutationTypeName := f.definition.Index.MutationTypeName.String()
+	if mutationTypeName == "" {
+		return
+	}
+
+	for i, item := range f.nodes.items {
+		if !item.Selected || item.deferInfo == nil || item.IsRequiredKeyField || item.isTypeName {
+			continue
+		}
+
+		branchIdx, ok := f.deferBranchNode(i, mutationTypeName)
+		if !ok {
+			continue
+		}
+
+		branch := f.nodes.items[branchIdx]
+		keySelectionSet, _ := f.keyJumpKey(branch)
+		sc := sameSourceKeyJump(branch.DataSourceHash, branch.TypeName, keySelectionSet)
+		branch.requiresKey = &sc
+	}
+}
+
+// keyJumpKey returns the first key of the enclosing entity that the data source of the node can supply and resolve.
+// ProcessDefer treats a key jump as a fetch anchor only on a root node, so a child node gets no key.
+func (f *DataSourceFilter) keyJumpKey(item *NodeSuggestion) (selectionSet string, ok bool) {
+	if !item.Selected || !item.IsRootNode || item.requiresKey != nil || item.IsRequiredKeyField || item.isTypeName {
+		return "", false
+	}
+
+	jumps, ok := f.jumpsForPathAndTypeName(item.ParentPath, item.TypeName)
+	if !ok {
+		return "", false
+	}
+	keys := jumps.Keys[item.DataSourceHash]
+	idx := slices.IndexFunc(keys, func(key KeyInfo) bool {
+		return key.Source && key.Target
+	})
+	if idx == -1 {
+		return "", false
+	}
+	return keys[idx].SelectionSet, true
+}
+
+// deferBranchNode returns the node where the deferred fetch of the field branches out with a key jump.
+// It is the nearest node from the field up to the mutation root field that keyJumpKey accepts.
+// It reports false without such a node, at a parent in the same defer with a key, and at another fetch anchor.
+func (f *DataSourceFilter) deferBranchNode(i int, mutationTypeName string) (branchIdx int, ok bool) {
+	deferID := f.nodes.items[i].deferInfo.ID
+	branchIdx = -1
+	current := i
+	for {
+		// Field requirements are not available here, so use assigned key jumps as fetch anchors.
+		// Include the starting field to reuse its jump on later filter passes.
+		if f.nodes.items[current].requiresKey != nil {
+			return -1, false
+		}
+
+		if _, hasKey := f.keyJumpKey(f.nodes.items[current]); branchIdx == -1 && hasKey {
+			branchIdx = current
+		}
+
+		parentIdx, ok := f.nodes.parentNodeOnSameSource(current)
+		if !ok || !f.nodes.items[parentIdx].Selected {
+			return -1, false
+		}
+		if f.nodes.isMutationRootField(parentIdx, mutationTypeName) {
+			return branchIdx, branchIdx != -1
+		}
+
+		parent := f.nodes.items[parentIdx]
+		if _, hasKey := f.keyJumpKey(parent); parent.deferInfo != nil && parent.deferInfo.ID == deferID && hasKey {
+			// The parent in the same defer takes the jump, and the field joins its fetch.
+			return -1, false
+		}
+		current = parentIdx
+	}
+}
+
 func (f *DataSourceFilter) jumpsForPathAndTypeName(path string, typeName string) (*DataSourceJumpsGraph, bool) {
 	jumpsForTypename, exists := f.jumpsForPathForTypename[KeyIndex{Path: path, TypeName: typeName}]
 	if !exists {
@@ -540,7 +615,7 @@ func (f *DataSourceFilter) assignKeys(itemIdx int, parentNodeIndexes []int) {
 	currentNode.requiresFallbackKey = false
 
 	// the newly selected parent may itself require a key to be reachable
-	f.assignKeys(parentIdx, f.nodes.treeNode(parentIdx).GetParent().GetData())
+	f.assignKeys(parentIdx, f.nodes.treeField(parentIdx).parent.suggestionIndexes)
 }
 
 // firstReachableKeyProvidingParent returns the first not yet selected parent duplicate
@@ -569,8 +644,8 @@ func (f *DataSourceFilter) firstReachableKeyProvidingParent(jumpsForTypename *Da
 			continue
 		}
 
-		parentTreeNode := f.nodes.treeNode(parentIdx)
-		if !f.canAssignKeys(parentIdx, parentTreeNode.GetParent().GetData()) {
+		parentField := f.nodes.treeField(parentIdx)
+		if !f.canAssignKeys(parentIdx, parentField.parent.suggestionIndexes) {
 			continue
 		}
 
@@ -647,7 +722,7 @@ func (f *DataSourceFilter) canAssignKeys(itemIdx int, parentNodeIndexes []int) b
 // On a second run in additional to all the checks from the first run
 // we select nodes which was not chosen by previous stages, so we just pick first available datasource
 func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
-	for id, treeNode := range TraverseBFS(f.nodes.responseTree) {
+	for id, field := range traverseBFS(f.nodes.responseTree) {
 		// f.nodes.printNodes("nodes")
 		// fmt.Println()
 
@@ -655,7 +730,7 @@ func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
 			continue
 		}
 
-		itemIDs := treeNode.GetData()
+		itemIDs := field.suggestionIndexes
 		if len(itemIDs) == 0 {
 			// no available nodes to select
 			continue
@@ -664,7 +739,7 @@ func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
 		if len(itemIDs) == 1 {
 			// such node already selected as unique
 
-			parentNodeIndexes := treeNode.GetParent().GetData()
+			parentNodeIndexes := field.parent.suggestionIndexes
 
 			f.assignKeys(itemIDs[0], parentNodeIndexes)
 			continue
@@ -690,7 +765,7 @@ func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
 				continue
 			}
 
-			parentNodeIndexes := treeNode.GetParent().GetData()
+			parentNodeIndexes := field.parent.suggestionIndexes
 
 			f.assignKeys(itemID, parentNodeIndexes)
 		}
@@ -765,7 +840,7 @@ func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
 
 				// when a node is a root query node, we will not have a parent
 				// so we need to check if the parent node id is not a root of a tree
-				if treeNode.GetParentID() != treeRootID {
+				if field.parent.id != treeRootID {
 					// we need to check if the node with the enabled resolver could actually get a key from the parent node
 					if !f.isSelectedParentCouldProvideKeysForCurrentNode(i) {
 						return true
@@ -812,7 +887,7 @@ func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
 
 				// when node is a root query node we will not have parent
 				// so we need to check if parent node id is not a root of a tree
-				if treeNode.GetParentID() != treeRootID {
+				if field.parent.id != treeRootID {
 					// we need to check if the node with enabled resolver could actually get a key from the parent node
 					if !f.isSelectedParentCouldProvideKeysForCurrentNode(i) {
 						return true
@@ -861,7 +936,7 @@ func (f *DataSourceFilter) selectDuplicateNodes(secondPass bool) {
 
 				// when node is a root query node we will not have parent
 				// so we need to check if parent node id is not a root of a tree
-				if treeNode.GetParentID() != treeRootID {
+				if field.parent.id != treeRootID {
 					// when node is not a root query node we also check if node could actually get a key from the parent node
 					if !f.isSelectedParentCouldProvideKeysForCurrentNode(i) {
 						return true
@@ -934,8 +1009,8 @@ func (f *DataSourceFilter) findPossibleParents(i int) (parentIds []int) {
 }
 
 func (f *DataSourceFilter) isSelectedParentCouldProvideKeysForCurrentNode(idx int) bool {
-	treeNode := f.nodes.treeNode(idx)
-	parentNodeIndexes := treeNode.GetParent().GetData()
+	field := f.nodes.treeField(idx)
+	parentNodeIndexes := field.parent.suggestionIndexes
 
 	for _, parentIdx := range parentNodeIndexes {
 		if !f.nodes.items[parentIdx].Selected {
@@ -1264,8 +1339,8 @@ func (f *DataSourceFilter) couldProvideChildFields(i int) bool {
 }
 
 func (f *DataSourceFilter) childsHasOnlyTypename(i int) (hasOnlyTypename bool) {
-	treeNode := f.nodes.treeNode(i)
-	children := treeNode.GetChildren()
+	field := f.nodes.treeField(i)
+	children := field.children
 
 	if len(children) == 0 {
 		return false
@@ -1275,7 +1350,7 @@ func (f *DataSourceFilter) childsHasOnlyTypename(i int) (hasOnlyTypename bool) {
 	hasFields := false
 
 	for _, child := range children {
-		itemIds := child.GetData()
+		itemIds := child.suggestionIndexes
 		if len(itemIds) == 0 {
 			// the field is intentionally left unplanned (unfetchable) -
 			// it has no suggestions and contributes neither fields nor typename
