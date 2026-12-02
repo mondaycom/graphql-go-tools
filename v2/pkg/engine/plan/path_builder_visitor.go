@@ -949,7 +949,7 @@ func (c *pathBuilderVisitor) planMutationRootWithPreviousPlanner(field *currentF
 		return -1, false
 	}
 
-	if c.secondaryRun && plannerConfig.HasPath(field.currentPath) {
+	if !c.firstRun && plannerConfig.HasPath(field.currentPath) {
 		return previousPlannerIdx, true
 	}
 
