@@ -265,6 +265,14 @@ func TestMinifier_PreserveMutationRootOrder(t *testing.T) {
 		assert.Regexp(t, `fragment \w+ on Item \{id url\}`, out)
 	})
 
+	t.Run("nested selection sets still sort", func(t *testing.T) {
+		setFlag(t, true)
+		// Child selections are written as { url id }; only the mutation root keeps its order.
+		out := minify(t, strings.ReplaceAll(mutation, "{ id url }", "{ url id }"))
+		assertOrder(t, out, aliases(11))
+		assert.Regexp(t, `fragment \w+ on Item \{id url\}`, out)
+	})
+
 	t.Run("mixed fields", func(t *testing.T) {
 		setFlag(t, true)
 		out := minify(t, `mutation { b: create_item(item_name: "b") { id url } a: archive_item(item_id: "1") { id url } c: create_item(item_name: "c") { id url } }`)
