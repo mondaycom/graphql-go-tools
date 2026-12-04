@@ -30,10 +30,10 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/datasource/httpclient"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/plan"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/engine/resolve"
-	"github.com/wundergraph/graphql-go-tools/v2/pkg/mondaytweaks"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/quotes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/internal/unsafebytes"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/lexer/literal"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/mondaytweaks"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
 
@@ -1858,13 +1858,13 @@ func getRelaxedPrintKitPool() *sync.Pool {
 }
 
 type Factory[T Configuration] struct {
-	executionContext      context.Context
-	httpClient            *http.Client
-	source                *Source
-	rpcTransport          grpcdatasource.RPCTransport
-	rpcTransportProvider  func() grpcdatasource.RPCTransport
-	subscriptionClient    GraphQLSubscriptionClient
-	printKitPool          *sync.Pool
+	executionContext     context.Context
+	httpClient           *http.Client
+	source               *Source
+	rpcTransport         grpcdatasource.RPCTransport
+	rpcTransportProvider func() grpcdatasource.RPCTransport
+	subscriptionClient   GraphQLSubscriptionClient
+	printKitPool         *sync.Pool
 }
 
 // NewFactory (HTTP) creates a new factory for the GraphQL datasource planner

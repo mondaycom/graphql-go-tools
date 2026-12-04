@@ -1,6 +1,8 @@
 package astnormalization
 
 import (
+	"slices"
+
 	"github.com/buger/jsonparser"
 	"github.com/tidwall/sjson"
 
@@ -145,12 +147,12 @@ func flushBatchedExtractedVariables(orig []byte, names, values [][]byte) []byte 
 
 	out := make([]byte, 0, size)
 	out = append(out, '{')
-	for i := len(newNames) - 1; i >= 0; i-- {
+	for i, name := range slices.Backward(newNames) {
 		if i != len(newNames)-1 {
 			out = append(out, ',')
 		}
 		out = append(out, '"')
-		out = append(out, newNames[i]...)
+		out = append(out, name...)
 		out = append(out, '"', ':')
 		out = append(out, newValues[i]...)
 	}

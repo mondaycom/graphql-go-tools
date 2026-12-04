@@ -939,6 +939,11 @@ func (c *pathBuilderVisitor) planMutationRootWithPreviousPlanner(field *currentF
 	}
 
 	plannerConfig := c.planners[previousPlannerIdx]
+	// a root field in a different defer group needs its own fetch,
+	// merging it would put deferred fields into a planner that never walks them
+	if plannerConfig.DeferID() != field.deferID {
+		return -1, false
+	}
 	dsConfiguration := plannerConfig.DataSourceConfiguration()
 	if suggestion.DataSourceHash != dsConfiguration.Hash() {
 		return -1, false

@@ -30,7 +30,7 @@ type Mutation {
 func buildAliasedBatchMutation(n int) string {
 	var b strings.Builder
 	b.WriteString("mutation {\n")
-	for i := 0; i < n; i++ {
+	for i := range n {
 		fmt.Fprintf(&b,
 			"  u%d: change_column_value(board_id: 5397435412, item_id: %d, column_id: \"numbers_mkkbc1yz\", value: \"%d\") { id }\n",
 			i, 6000000000+i, i*100)
