@@ -13,6 +13,7 @@ import (
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astparser"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astprinter"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/astvisitor"
+	"github.com/wundergraph/graphql-go-tools/v2/pkg/mondaytweaks"
 	"github.com/wundergraph/graphql-go-tools/v2/pkg/operationreport"
 )
 
@@ -149,7 +150,19 @@ func (m *Minifier) setupAst() {
 }
 
 func (m *Minifier) sortAst(doc *ast.Document) {
+	// Mutation root fields execute serially in document order, so the root selection set of
+	// a mutation keeps its order when the flag is on. The root ref is read here, before the
+	// minifyVisitor walk, because EnterSelectionSet overwrites it on m.temp while hashing.
+	preservedRoot := -1
+	if mondaytweaks.PreserveMutationRootOrderInMinify.Load() &&
+		len(doc.OperationDefinitions) > 0 &&
+		doc.OperationDefinitions[0].OperationType == ast.OperationTypeMutation {
+		preservedRoot = doc.OperationDefinitions[0].SelectionSet
+	}
 	for i := range doc.SelectionSets {
+		if i == preservedRoot {
+			continue
+		}
 		slices.SortFunc(doc.SelectionSets[i].SelectionRefs, func(a, b int) int {
 			left := doc.Selections[a]
 			right := doc.Selections[b]

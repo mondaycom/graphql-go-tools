@@ -68,6 +68,19 @@ var (
 	// semantics are preserved across subgraph boundaries.
 	MergeContiguousMutationRootFields atomic.Bool
 
+	// PreserveMutationRootOrderInMinify keeps a mutation operation's root selection set in
+	// document order when the astminify Minifier sorts the AST (MinifyOptions.SortAST).
+	// Without it the minifier sorts every selection set by field name and alias as strings,
+	// the mutation root included, so a merged upstream mutation (see
+	// MergeContiguousMutationRootFields) with aliases m0..m10 is sent as m0, m1, m10, m2, ...
+	// Mutation root fields run serially in document order, so the subgraph would then apply
+	// them out of order. This only happens when minifying wins, i.e. a repeated selection is
+	// extracted into a fragment. Nested selection sets, query and subscription roots, and
+	// argument and directive lists still sort as before. When false the minifier output is
+	// unchanged. The upstream body is printed at plan time, so a flip only applies to newly
+	// planned operations.
+	PreserveMutationRootOrderInMinify atomic.Bool
+
 	// OptimizeVariablesExtraction linearizes the variable-extraction normalizer, whose
 	// upstream implementation is super-linear on the aliased-batch mutation shape (one
 	// anonymous mutation with N aliased root fields, all arguments inline). For such
